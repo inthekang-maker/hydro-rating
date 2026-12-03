@@ -5152,7 +5152,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
     <div>
       <section className="card">
         <div className="section-header">
-          <h2>계기수위-측정성과</h2>
+          <h2>계기수위-환산유량</h2>
           <div className="grid-actions">
             <button
               className={periodKey === '3h' ? 'btn' : 'btn secondary'}
@@ -8015,7 +8015,7 @@ export default function App() {
             style={{ background: instrumentSubTab === 'history' ? '#1f6feb' : '#6c757d' }}
             onClick={() => setInstrumentSubTab('history')}
           >
-            계기수위-측정성과
+            계기수위-환산유량
           </button>
         </div>
 
