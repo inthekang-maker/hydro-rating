@@ -1334,12 +1334,8 @@ const roundTo = (value, digits = 2) => {
 }
 
 const formatHrfcoDateTime = (date) => {
-  const yyyy = String(date.getFullYear())
-  const mm = String(date.getMonth() + 1).padStart(2, '0')
-  const dd = String(date.getDate()).padStart(2, '0')
-  const hh = String(date.getHours()).padStart(2, '0')
-  const mi = String(date.getMinutes()).padStart(2, '0')
-  return `${yyyy}${mm}${dd}${hh}${mi}`
+  const kst = new Date(date.getTime() + 9 * 3600000)
+  return kst.toISOString().slice(0, 16).replace(/[-T:]/g, '')
 }
 
 const normalizeHrfcoStationName = (value) =>
@@ -1488,53 +1484,14 @@ const getHrfcoQueryEndTime = (referenceTime = new Date()) => {
   return floorToTenMinuteSlot(base)
 }
 
-const fetchLatestHrfcoWaterLevel = async (apiKey, stationName, referenceTime = new Date()) => {
-  const trimmedApiKey = String(apiKey || '').trim()
-  const trimmedStationName = String(stationName || '').trim()
-  const clickTime = referenceTime instanceof Date && !Number.isNaN(referenceTime.getTime())
-    ? new Date(referenceTime.getTime())
-    : new Date()
-
-  if (!trimmedApiKey) {
-    throw new Error('API 키가 비어 있습니다.')
-  }
-  if (!trimmedStationName) {
-    throw new Error('지점명이 비어 있습니다.')
-  }
-
-  const stationCode = await findHrfcoStationCodeByName(trimmedApiKey, trimmedStationName)
-  const queryEndTime = getHrfcoQueryEndTime(clickTime)
-
-  const fallbackWindows = [72, 24, 6] // hours
-  const rowMap = new Map()
-
-  for (const hours of fallbackWindows) {
-    const start = new Date(queryEndTime.getTime() - hours * 60 * 60 * 1000)
-    const url = `https://api.hrfco.go.kr/${encodeURIComponent(trimmedApiKey)}/waterlevel/list/10M/${encodeURIComponent(stationCode)}/${formatHrfcoDateTime(start)}/${formatHrfcoDateTime(queryEndTime)}.xml`
-
-    try {
-      const response = await fetch(url)
-      if (!response.ok) continue
-
-      const xmlText = await response.text()
-      const rows = extractHrfcoWaterLevelRowsFromXml(xmlText, stationCode, trimmedStationName)
-      for (const row of rows) {
-        if (!rowMap.has(row.ymdhm)) {
-          rowMap.set(row.ymdhm, row)
-        }
-      }
-    } catch {
-      // 다음 범위로 계속 시도
-    }
-  }
-
-  const sorted = Array.from(rowMap.values()).sort((a, b) => b.ymdhm.localeCompare(a.ymdhm))
-  return {
-    current: sorted[0] || null,
-    previous: sorted[1] || null,
-    stationCode,
-    stationName: trimmedStationName
-  }
+const fetchLatestHrfcoWaterLevel = async (apiKey, stationName, referenceTime = new Date(), stationCode = '') => {
+  const end = getHrfcoQueryEndTime(referenceTime)
+  const start = new Date(end.getTime() - 3 * 3600000)
+  const rows = await fetchHrfcoWaterLevelRowsBetween(apiKey, stationName, start, end, stationCode)
+  const target = formatHrfcoDateTime(end)
+  const previousTarget = formatHrfcoDateTime(new Date(end.getTime() - 600000))
+  return { current: rows.find(r => r.ymdhm === target) || null,
+    previous: rows.find(r => r.ymdhm === previousTarget) || null }
 }
 
 const buildCurrentWaterEntries = (station, currentValue, previousValue, currentTime = '') => {
@@ -1562,7 +1519,7 @@ const buildCurrentWaterEntries = (station, currentValue, previousValue, currentT
     const currentRounded = roundTo(currentValue, 2)
     if (currentRounded !== null) {
       const exactMatch = historicalEntries.some((item) => item.value === currentRounded)
-      const previousRounded = roundTo(previousValue, 2)
+      const previousRounded = previousValue == null ? null : roundTo(previousValue, 2)
 
       let symbol = '-'
       if (previousRounded !== null) {
@@ -3625,7 +3582,7 @@ const runWithConcurrency = async (items, limit, worker) => {
   return results
 }
 
-const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, endTime) => {
+const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, endTime, explicitStationCode = '') => {
   const trimmedApiKey = String(apiKey || '').trim()
   const trimmedStationName = String(stationName || '').trim()
   const start = startTime instanceof Date && !Number.isNaN(startTime.getTime()) ? cloneDate(startTime) : null
@@ -3641,7 +3598,7 @@ const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, e
     throw new Error('조회 기간이 올바르지 않습니다.')
   }
 
-  const stationCode = await findHrfcoStationCodeByName(trimmedApiKey, trimmedStationName)
+  const stationCode = String(explicitStationCode || '').trim() || await findHrfcoStationCodeByName(trimmedApiKey, trimmedStationName)
   const url = `https://api.hrfco.go.kr/${encodeURIComponent(trimmedApiKey)}/waterlevel/list/10M/${encodeURIComponent(stationCode)}/${formatHrfcoDateTime(start)}/${formatHrfcoDateTime(end)}.xml`
   const response = await fetch(url)
   if (!response.ok) {
@@ -3855,19 +3812,17 @@ function ThreeHourWaterDetail({ station, apiKey, observationTime, onClose }) {
       setRows([])
       setRangeLabel('')
       try {
-        const end = parseDateTime(observationTime)
-        if (!end) throw new Error('최신 관측시각을 확인할 수 없습니다. 현재 수위를 다시 조회해 주세요.')
+        const end = getInstrumentQueryEndTime(new Date())
         const start = new Date(end.getTime() - 3 * 60 * 60 * 1000)
         const map = new Map()
-        for (const range of splitInstrumentHistoryRangeByMonth(start, end)) {
-          const fetched = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, range.start, range.end)
+        for (const range of [{start, end}]) {
+          const fetched = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, range.start, range.end, station.code)
           for (const row of fetched) {
-            const date = parseDateTime(row.ymdhm)
-            if (date && date >= start && date <= end) map.set(row.ymdhm, row)
+            if (row.ymdhm >= formatHrfcoDateTime(start) && row.ymdhm <= formatHrfcoDateTime(end)) map.set(row.ymdhm, row)
           }
         }
         if (!cancelled) {
-          setRangeLabel(`${formatDateTimeDisplay(start)} ~ ${formatDateTimeDisplay(end)} (최신 관측시각 기준)`)
+          setRangeLabel(`${formatYmdhm(formatHrfcoDateTime(start))} ~ ${formatYmdhm(formatHrfcoDateTime(end))} (KST)`)
           setRows(Array.from(map.values()).sort((a, b) => b.ymdhm.localeCompare(a.ymdhm)))
         }
       } catch (e) {
@@ -4044,13 +3999,15 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
 
     setIsFetching(true)
     setStatusMessage('현재 수위를 조회하는 중입니다...')
-    setCurrentWaterBaseTime('')
+    const reference = getHrfcoQueryEndTime(new Date())
+    setCurrentWaterBaseTime(formatHrfcoDateTime(reference))
+    setCurrentWaterResults({})
 
     try {
       const results = await Promise.all(
         filteredStations.map(async (station) => {
           const stationName = String(station.name || '').trim()
-          const previous = currentWaterResults[station.id] || {
+          const previous = {
             currentWater: null,
             currentTime: '',
             previousWater: null,
@@ -4063,7 +4020,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
           }
 
           try {
-            const latest = await fetchLatestHrfcoWaterLevel(apiKey, stationName, new Date())
+            const latest = await fetchLatestHrfcoWaterLevel(apiKey, stationName, reference, station.code)
             if (latest && latest.current && latest.current.value !== null && latest.current.value !== undefined) {
               return [station.id, {
                 currentWater: latest.current.value,
@@ -4076,7 +4033,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
 
             return [station.id, {
               ...previous,
-              error: '최근 수위를 찾지 못했습니다.'
+              error: '현재 시각 자료 미수신'
             }]
           } catch (error) {
             return [station.id, {
@@ -4087,16 +4044,11 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
         })
       )
 
-      const firstSuccess = results.find(([, data]) => data?.currentTime)
-      if (firstSuccess?.[1]?.currentTime) {
-        setCurrentWaterBaseTime(firstSuccess[1].currentTime)
-      }
-
       setCurrentWaterResults((prev) => ({
         ...prev,
         ...Object.fromEntries(results)
       }))
-      setStatusMessage('현재 수위 조회가 완료되었습니다.')
+      setStatusMessage(`현재 시각 기준 조회 완료 · 수신 ${results.filter(([,r]) => r.currentTime).length}개 / 미수신·실패 ${results.filter(([,r]) => !r.currentTime).length}개`)
     } catch (error) {
       setStatusMessage(error instanceof Error ? error.message : '현재 수위 조회 실패')
     } finally {
@@ -4165,7 +4117,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
 
             {currentWaterBaseTime ? (
               <span className="muted" style={{ fontSize: '14px' }}>
-                {`${formatYmdhm(currentWaterBaseTime)} 기준`}
+                {`${formatYmdhm(currentWaterBaseTime)} KST 조회 기준`}
               </span>
             ) : null}
           </div>
@@ -4219,6 +4171,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
                         <div>{col.station.name || '지점 없음'}</div>
                         <div className="muted" style={{ fontSize: '12px' }}>
                           {col.station.code || '코드 없음'}
+                          {col.currentTime ? <div>{formatYmdhm(col.currentTime)}</div> : col.error ? <div style={{color: '#b91c1c'}}>{col.error}</div> : null}
                         </div>
                       </th>
                     ))}
@@ -4657,11 +4610,10 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
           let successfulRequests = 0
           for (const range of splitInstrumentHistoryRangeByMonth(start, end)) {
             try {
-              const rows = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, range.start, range.end)
+              const rows = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, range.start, range.end, station.code)
               successfulRequests += 1
               rows.forEach(row => {
-                const date = parseYmdhmToDate(row.ymdhm)
-                if (date && date >= start && date <= end) map.set(row.ymdhm, row.value)
+                if (row.ymdhm >= formatHrfcoDateTime(start) && row.ymdhm <= formatHrfcoDateTime(end)) map.set(row.ymdhm, row.value)
               })
             } catch (error) {
               console.warn('Short history request failed:', error?.message || 'request failed')
@@ -4671,24 +4623,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
         }
         const direct = await fetchRange(queryStart, queryEnd)
         if (direct.map.size) return { map: direct.map, fallback: false }
-        // The provider may not yet publish today's observations. Search recent
-        // history, then use the latest available observation as the end time.
-        const previousEnd = new Date(queryEnd.getTime())
-        previousEnd.setHours(0, 0, 0, 0)
-        previousEnd.setMinutes(-10)
-        let anySuccess = direct.successfulRequests > 0
-        for (const end of [queryEnd, previousEnd]) {
-          const start = new Date(end.getTime() - 72 * 60 * 60 * 1000)
-          const recent = await fetchRange(start, end)
-          anySuccess = anySuccess || recent.successfulRequests > 0
-          const latest = sortYmdhmList([...recent.map.keys()], false)[0]
-          if (!latest) continue
-          const latestDate = parseYmdhmToDate(latest)
-          const cutoff = new Date(latestDate.getTime() - duration)
-          const map = new Map([...recent.map].filter(([time]) => parseYmdhmToDate(time) >= cutoff))
-          return { map, fallback: true }
-        }
-        return { map: new Map(), fallback: false, failed: !anySuccess }
+        return { map: new Map(), fallback: false, failed: !direct.successfulRequests }
       })
       const rowsByStation = {}
       const times = []
