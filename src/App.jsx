@@ -1368,7 +1368,7 @@ const loadHrfcoStationInfo = async (apiKey) => {
   cachedHrfcoStationInfoApiKey = trimmedApiKey
   cachedHrfcoStationInfoPromise = (async () => {
     const url = `https://api.hrfco.go.kr/${encodeURIComponent(trimmedApiKey)}/waterlevel/info.xml`
-    const response = await fetch(url, { cache: 'no-store' })
+    const response = await fetch(url)
     if (!response.ok) {
       throw new Error(`지점 정보 API 요청 실패 (${response.status})`)
     }
@@ -1478,13 +1478,6 @@ const floorToTenMinuteSlot = (date) => {
   return d
 }
 
-// HRFCO calendar values are KST. Keep wall-clock dates compatible with existing UI.
-const getHrfcoKstWallTime = (instant = new Date()) => {
-  const kst = new Date(instant.getTime() + 9 * 60 * 60 * 1000)
-  return new Date(kst.getUTCFullYear(), kst.getUTCMonth(), kst.getUTCDate(),
-    kst.getUTCHours(), kst.getUTCMinutes(), 0, 0)
-}
-
 const getHrfcoQueryEndTime = (referenceTime = new Date()) => {
   const base = referenceTime instanceof Date && !Number.isNaN(referenceTime.getTime())
     ? new Date(referenceTime.getTime())
@@ -1492,16 +1485,57 @@ const getHrfcoQueryEndTime = (referenceTime = new Date()) => {
 
   // 최근 완료된 10분 시점까지만 조회한다.
   // 예) 15:01~15:09 -> 15:00, 15:10~15:19 -> 15:10
-  return floorToTenMinuteSlot(getHrfcoKstWallTime(base))
+  return floorToTenMinuteSlot(base)
 }
 
-const fetchLatestHrfcoWaterLevel = async (apiKey, stationName, referenceTime = new Date(), stationCode = '') => {
-  const end = getHrfcoQueryEndTime(referenceTime)
-  const start = new Date(end.getTime() - 3 * 60 * 60 * 1000)
-  const rows = await fetchRecentHrfcoRows(apiKey, stationName, start, end, stationCode)
-  return { current: rows[0] || null, previous: rows[1] || null }
-}
+const fetchLatestHrfcoWaterLevel = async (apiKey, stationName, referenceTime = new Date()) => {
+  const trimmedApiKey = String(apiKey || '').trim()
+  const trimmedStationName = String(stationName || '').trim()
+  const clickTime = referenceTime instanceof Date && !Number.isNaN(referenceTime.getTime())
+    ? new Date(referenceTime.getTime())
+    : new Date()
 
+  if (!trimmedApiKey) {
+    throw new Error('API 키가 비어 있습니다.')
+  }
+  if (!trimmedStationName) {
+    throw new Error('지점명이 비어 있습니다.')
+  }
+
+  const stationCode = await findHrfcoStationCodeByName(trimmedApiKey, trimmedStationName)
+  const queryEndTime = getHrfcoQueryEndTime(clickTime)
+
+  const fallbackWindows = [72, 24, 6] // hours
+  const rowMap = new Map()
+
+  for (const hours of fallbackWindows) {
+    const start = new Date(queryEndTime.getTime() - hours * 60 * 60 * 1000)
+    const url = `https://api.hrfco.go.kr/${encodeURIComponent(trimmedApiKey)}/waterlevel/list/10M/${encodeURIComponent(stationCode)}/${formatHrfcoDateTime(start)}/${formatHrfcoDateTime(queryEndTime)}.xml`
+
+    try {
+      const response = await fetch(url)
+      if (!response.ok) continue
+
+      const xmlText = await response.text()
+      const rows = extractHrfcoWaterLevelRowsFromXml(xmlText, stationCode, trimmedStationName)
+      for (const row of rows) {
+        if (!rowMap.has(row.ymdhm)) {
+          rowMap.set(row.ymdhm, row)
+        }
+      }
+    } catch {
+      // 다음 범위로 계속 시도
+    }
+  }
+
+  const sorted = Array.from(rowMap.values()).sort((a, b) => b.ymdhm.localeCompare(a.ymdhm))
+  return {
+    current: sorted[0] || null,
+    previous: sorted[1] || null,
+    stationCode,
+    stationName: trimmedStationName
+  }
+}
 
 const buildCurrentWaterEntries = (station, currentValue, previousValue, currentTime = '') => {
   const historicalEntries = (station.measurements || [])
@@ -1528,7 +1562,7 @@ const buildCurrentWaterEntries = (station, currentValue, previousValue, currentT
     const currentRounded = roundTo(currentValue, 2)
     if (currentRounded !== null) {
       const exactMatch = historicalEntries.some((item) => item.value === currentRounded)
-      const previousRounded = previousValue == null ? null : roundTo(previousValue, 2)
+      const previousRounded = roundTo(previousValue, 2)
 
       let symbol = '-'
       if (previousRounded !== null) {
@@ -3138,11 +3172,11 @@ const getInstrumentReferenceDate = (referenceTime = new Date()) => {
 
 const getInstrumentQueryEndTime = (referenceTime = new Date()) => {
   const base = getInstrumentReferenceDate(referenceTime)
-  return getHrfcoQueryEndTime(base)
+  return floorToTenMinuteSlot(base)
 }
 
 const getInstrumentYearStart = (referenceTime = new Date()) => {
-  const base = getHrfcoKstWallTime(referenceTime)
+  const base = getInstrumentReferenceDate(referenceTime)
   return new Date(base.getFullYear(), 0, 1, 0, 10, 0, 0)
 }
 
@@ -3591,7 +3625,7 @@ const runWithConcurrency = async (items, limit, worker) => {
   return results
 }
 
-const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, endTime, registeredCode = '') => {
+const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, endTime) => {
   const trimmedApiKey = String(apiKey || '').trim()
   const trimmedStationName = String(stationName || '').trim()
   const start = startTime instanceof Date && !Number.isNaN(startTime.getTime()) ? cloneDate(startTime) : null
@@ -3607,9 +3641,9 @@ const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, e
     throw new Error('조회 기간이 올바르지 않습니다.')
   }
 
-  const stationCode = String(registeredCode || '').trim() || await findHrfcoStationCodeByName(trimmedApiKey, trimmedStationName)
+  const stationCode = await findHrfcoStationCodeByName(trimmedApiKey, trimmedStationName)
   const url = `https://api.hrfco.go.kr/${encodeURIComponent(trimmedApiKey)}/waterlevel/list/10M/${encodeURIComponent(stationCode)}/${formatHrfcoDateTime(start)}/${formatHrfcoDateTime(end)}.xml`
-  const response = await fetch(url, { cache: 'no-store' })
+  const response = await fetch(url)
   if (!response.ok) {
     throw new Error(`수위 자료 조회 실패 (${response.status})`)
   }
@@ -3618,30 +3652,6 @@ const fetchHrfcoWaterLevelRowsBetween = async (apiKey, stationName, startTime, e
   const rows = extractHrfcoWaterLevelRowsFromXml(xmlText, stationCode, trimmedStationName)
   rows.sort((a, b) => b.ymdhm.localeCompare(a.ymdhm))
   return rows
-}
-
-// Retry an empty short request using calendar-day boundaries, then strictly clip.
-const fetchRecentHrfcoRows = async (apiKey, name, start, end, code = '') => {
-  const low = formatHrfcoDateTime(start), high = formatHrfcoDateTime(end)
-  const map = new Map()
-  let successful = false, lastError
-  const collect = async (from, to) => {
-    try {
-      const rows = await fetchHrfcoWaterLevelRowsBetween(apiKey, name, from, to, code)
-      successful = true
-      rows.forEach(row => {
-        if (row.ymdhm >= low && row.ymdhm <= high) map.set(row.ymdhm, row)
-      })
-    } catch (error) { lastError = error }
-  }
-  for (const range of splitInstrumentHistoryRangeByMonth(start, end)) await collect(range.start, range.end)
-  if (!map.size || !map.has(high)) {
-    const midnight = new Date(start.getTime())
-    midnight.setHours(0, 0, 0, 0)
-    for (const range of splitInstrumentHistoryRangeByMonth(midnight, end)) await collect(range.start, range.end)
-  }
-  if (!successful) throw lastError || new Error('수위 자료 조회 실패')
-  return Array.from(map.values()).sort((a, b) => b.ymdhm.localeCompare(a.ymdhm))
 }
 
 const mergeRowsByStation = (baseRowsByStation, additions) => {
@@ -3836,7 +3846,6 @@ function ThreeHourWaterDetail({ station, apiKey, onClose }) {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [queryLabel, setQueryLabel] = useState('')
   useEffect(() => {
     let cancelled = false
     const load = async () => {
@@ -3845,8 +3854,7 @@ function ThreeHourWaterDetail({ station, apiKey, onClose }) {
       try {
         const end = getInstrumentQueryEndTime(new Date())
         const start = new Date(end.getTime() - 3 * 60 * 60 * 1000)
-        setQueryLabel(`${formatDateTimeDisplay(start)} ~ ${formatDateTimeDisplay(end)} KST`)
-        const fetched = await fetchRecentHrfcoRows(apiKey, station.name, start, end, station.code)
+        const fetched = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, start, end)
         if (!cancelled) setRows(fetched.sort((a, b) => b.ymdhm.localeCompare(a.ymdhm)))
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : '조회 실패')
@@ -3856,7 +3864,7 @@ function ThreeHourWaterDetail({ station, apiKey, onClose }) {
     }
     load()
     return () => { cancelled = true }
-  }, [station.id, station.name, station.code, apiKey])
+  }, [station.id, station.name, apiKey])
   return (
     <div role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
       style={{ position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(0,0,0,.48)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
@@ -3866,7 +3874,7 @@ function ThreeHourWaterDetail({ station, apiKey, onClose }) {
           <h2>{station.name} ({station.code || '코드 없음'})</h2>
           <button className="btn secondary" onClick={onClose}>닫기</button>
         </div>
-        <p className="muted">최근 3시간 · 10분 간격 수위자료 (최신순) · {queryLabel}</p>
+        <p className="muted">최근 3시간 · 10분 간격 수위자료 (최신순)</p>
         {loading ? <p>조회 중...</p> : error ? <p role="alert">{error}</p> : rows.length === 0 ? <p>해당 기간의 자료가 없습니다.</p> : (
 
           <div className="table-wrap" style={{ width: '100%', overflowX: 'auto' }}>
@@ -4021,15 +4029,13 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
 
     setIsFetching(true)
     setStatusMessage('현재 수위를 조회하는 중입니다...')
-    const referenceTime = new Date()
-    setCurrentWaterBaseTime(formatHrfcoDateTime(getHrfcoQueryEndTime(referenceTime)))
-    setCurrentWaterResults({})
+    setCurrentWaterBaseTime('')
 
     try {
       const results = await Promise.all(
         filteredStations.map(async (station) => {
           const stationName = String(station.name || '').trim()
-          const previous = {
+          const previous = currentWaterResults[station.id] || {
             currentWater: null,
             currentTime: '',
             previousWater: null,
@@ -4042,7 +4048,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
           }
 
           try {
-            const latest = await fetchLatestHrfcoWaterLevel(apiKey, stationName, referenceTime, station.code)
+            const latest = await fetchLatestHrfcoWaterLevel(apiKey, stationName, new Date())
             if (latest && latest.current && latest.current.value !== null && latest.current.value !== undefined) {
               return [station.id, {
                 currentWater: latest.current.value,
@@ -4066,11 +4072,16 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
         })
       )
 
+      const firstSuccess = results.find(([, data]) => data?.currentTime)
+      if (firstSuccess?.[1]?.currentTime) {
+        setCurrentWaterBaseTime(firstSuccess[1].currentTime)
+      }
+
       setCurrentWaterResults((prev) => ({
         ...prev,
         ...Object.fromEntries(results)
       }))
-      setStatusMessage(`현재 수위 조회 완료 · 수신 ${results.filter(([, d]) => d.currentTime).length}개 / 미수신·실패 ${results.filter(([, d]) => !d.currentTime).length}개 지점`)
+      setStatusMessage('현재 수위 조회가 완료되었습니다.')
     } catch (error) {
       setStatusMessage(error instanceof Error ? error.message : '현재 수위 조회 실패')
     } finally {
@@ -4139,7 +4150,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
 
             {currentWaterBaseTime ? (
               <span className="muted" style={{ fontSize: '14px' }}>
-                {`${formatYmdhm(currentWaterBaseTime)} 조회 기준 (KST)`}
+                {`${formatYmdhm(currentWaterBaseTime)} 기준`}
               </span>
             ) : null}
           </div>
@@ -4194,7 +4205,6 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
                         <div className="muted" style={{ fontSize: '12px' }}>
                           {col.station.code || '코드 없음'}
                         </div>
-                        <div className="muted" style={{ fontSize: '11px' }}>{col.currentTime ? formatYmdhm(col.currentTime) : col.error}</div>
                       </th>
                     ))}
                   </tr>
@@ -4397,7 +4407,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
     setHistoryLoadedLabel('')
   }
 
-  const fetchHistorySlice = async (startTime, endTime, ascending = false, recent = false) => {
+  const fetchHistorySlice = async (startTime, endTime, ascending = false) => {
     const apiKey = String(hrfcoApiKey || '').trim()
     if (!apiKey) {
       throw new Error('API 키를 입력해 주세요.')
@@ -4407,7 +4417,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
     }
 
     const results = await runWithConcurrency(filteredStations, 3, async (station) => {
-      const rows = await (recent ? fetchRecentHrfcoRows : fetchHrfcoWaterLevelRowsBetween)(apiKey, station.name, startTime, endTime, station.code)
+      const rows = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, startTime, endTime)
       return { stationId: station.id, rows }
     })
 
@@ -4518,7 +4528,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
     setHistoryStatus(`${sliceLabel || '수위 자료'}를 조회하는 중입니다...`)
 
     try {
-      const result = await fetchHistorySlice(startTime, endTime, ascending, true)
+      const result = await fetchHistorySlice(startTime, endTime, ascending)
       const label = sliceLabel || '조회'
 
       setPeriodKey(mode)
@@ -4526,7 +4536,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
       setHistoryRowsByStation((prev) => (append ? mergeRowsByStation(prev, result.rowsByStation) : result.rowsByStation))
       setHistoryTimes((prev) => (append ? sortYmdhmList([...prev, ...result.times], ascending) : result.times))
       setHistoryLoadedLabel(sliceLabel)
-      setHistoryStatus(`${label} ${result.times.length ? `완료 · 최신 관측 ${formatYmdhm(result.times[0])}` : '자료 없음'}${result.failCount > 0 ? ` (실패 ${result.failCount}개 지점)` : ''}`)
+      setHistoryStatus(`${label} 완료${result.failCount > 0 ? ` (실패 ${result.failCount}개 지점)` : ''}`)
       return true
     } catch (error) {
       setHistoryStatus(error instanceof Error ? error.message : '수위 자료 조회 실패')
@@ -4549,7 +4559,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
 
     const referenceTime = new Date()
     const yearStart = getInstrumentYearStart(referenceTime)
-    const currentMonthStart = getMonthStart(getHrfcoKstWallTime(referenceTime))
+    const currentMonthStart = getMonthStart(referenceTime)
 
     const monthStarts = [new Date(yearStart.getTime())]
     for (
@@ -4619,7 +4629,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
     setHistoryMode('period')
     setPeriodKey(selected.key)
     resetHistory()
-    await applyHistorySlice(queryStart, queryEnd, selected.key, false, false, `${selected.label} (${formatDateTimeDisplay(queryStart)} ~ ${formatDateTimeDisplay(queryEnd)} KST)`)
+    await applyHistorySlice(queryStart, queryEnd, selected.key, false, false, `${selected.label} 자료`)
   }
 
   const handleLoadCustomPeriod = async () => {
@@ -5147,7 +5157,6 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '3h' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('3h')}
-              disabled={historyLoading}
             >
               3시간
             </button>
@@ -5155,7 +5164,6 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '6h' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('6h')}
-              disabled={historyLoading}
             >
               6시간
             </button>
@@ -5163,7 +5171,6 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '12h' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('12h')}
-              disabled={historyLoading}
             >
               12시간
             </button>
@@ -5171,7 +5178,6 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '1d' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('1d')}
-              disabled={historyLoading}
             >
               1일
             </button>
@@ -5179,7 +5185,6 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === 'all' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('all')}
-              disabled={historyLoading}
             >
               전체
             </button>
@@ -5416,7 +5421,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
         {stationColumns.length === 0 ? (
           <div className="muted">선택된 지점이 없습니다.</div>
         ) : historyTimes.length === 0 ? (
-          <div className="muted">{historyStatus || '조회 버튼을 눌러 수위 자료를 불러오세요.'}</div>
+          <div className="muted">조회 버튼을 눌러 수위 자료를 불러오세요.</div>
         ) : (
           <VirtualizedHistoryTable
             stationColumns={stationColumns}
