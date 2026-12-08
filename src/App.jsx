@@ -3842,20 +3842,34 @@ function VirtualizedHistoryTable({ stationColumns, times, ascending = false, sho
   )
 }
 
-function ThreeHourWaterDetail({ station, apiKey, onClose }) {
+function ThreeHourWaterDetail({ station, apiKey, observationTime, onClose }) {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [rangeLabel, setRangeLabel] = useState('')
   useEffect(() => {
     let cancelled = false
     const load = async () => {
       setLoading(true)
       setError('')
+      setRows([])
+      setRangeLabel('')
       try {
-        const end = getInstrumentQueryEndTime(new Date())
+        const end = parseDateTime(observationTime)
+        if (!end) throw new Error('최신 관측시각을 확인할 수 없습니다. 현재 수위를 다시 조회해 주세요.')
         const start = new Date(end.getTime() - 3 * 60 * 60 * 1000)
-        const fetched = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, start, end)
-        if (!cancelled) setRows(fetched.sort((a, b) => b.ymdhm.localeCompare(a.ymdhm)))
+        const map = new Map()
+        for (const range of splitInstrumentHistoryRangeByMonth(start, end)) {
+          const fetched = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, range.start, range.end)
+          for (const row of fetched) {
+            const date = parseDateTime(row.ymdhm)
+            if (date && date >= start && date <= end) map.set(row.ymdhm, row)
+          }
+        }
+        if (!cancelled) {
+          setRangeLabel(`${formatDateTimeDisplay(start)} ~ ${formatDateTimeDisplay(end)} (최신 관측시각 기준)`)
+          setRows(Array.from(map.values()).sort((a, b) => b.ymdhm.localeCompare(a.ymdhm)))
+        }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : '조회 실패')
       } finally {
@@ -3864,7 +3878,7 @@ function ThreeHourWaterDetail({ station, apiKey, onClose }) {
     }
     load()
     return () => { cancelled = true }
-  }, [station.id, station.name, apiKey])
+  }, [station.id, station.name, apiKey, observationTime])
   return (
     <div role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
       style={{ position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(0,0,0,.48)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
@@ -3875,6 +3889,7 @@ function ThreeHourWaterDetail({ station, apiKey, onClose }) {
           <button className="btn secondary" onClick={onClose}>닫기</button>
         </div>
         <p className="muted">최근 3시간 · 10분 간격 수위자료 (최신순)</p>
+        {rangeLabel && <p className="muted">{rangeLabel}</p>}
         {loading ? <p>조회 중...</p> : error ? <p role="alert">{error}</p> : rows.length === 0 ? <p>해당 기간의 자료가 없습니다.</p> : (
 
           <div className="table-wrap" style={{ width: '100%', overflowX: 'auto' }}>
@@ -4091,7 +4106,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
 
   return (
     <div>
-      {detailStation && <ThreeHourWaterDetail station={detailStation} apiKey={hrfcoApiKey} onClose={() => setDetailStation(null)} />}
+      {detailStation && <ThreeHourWaterDetail station={detailStation.station} observationTime={detailStation.observationTime} apiKey={hrfcoApiKey} onClose={() => setDetailStation(null)} />}
       <section className="card">
         <h2>빈수위 찾기</h2>
         <div className="row">
@@ -4240,7 +4255,7 @@ function CurrentWaterLevelPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange }) {
                             }}
                           >
                             {entry?.isCurrent ? (
-                              <button type="button" onClick={() => setDetailStation(col.station)}
+                              <button type="button" onClick={() => setDetailStation({ station: col.station, observationTime: col.currentTime })}
                                 title="최근 3시간 10분 수위자료 보기"
                                 style={{ border: 0, background: 'transparent', color: 'inherit', font: 'inherit', cursor: 'pointer', textDecoration: 'underline' }}>
                                 {entry.display}
