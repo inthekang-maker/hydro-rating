@@ -4617,19 +4617,85 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
 
   const handleLoadPeriod = async (key) => {
     const selected = periodMap[key]
-    if (!selected) return
-
+    if (!selected || historyLoading) return
     if (selected.key === 'all') {
       await loadAllHistoryUntilCurrent()
       return
     }
-
+    const apiKey = String(hrfcoApiKey || '').trim()
+    if (!apiKey || filteredStations.length === 0) {
+      window.alert(!apiKey ? 'API 키를 입력해 주세요.' : '선택된 지점이 없습니다.')
+      return
+    }
     const queryEnd = getInstrumentQueryEndTime(new Date())
-    const queryStart = new Date(queryEnd.getTime() - selected.hours * 60 * 60 * 1000)
+    const duration = selected.hours * 60 * 60 * 1000
+    const queryStart = new Date(queryEnd.getTime() - duration)
     setHistoryMode('period')
-    setPeriodKey(selected.key)
+    setPeriodKey(key)
     resetHistory()
-    await applyHistorySlice(queryStart, queryEnd, selected.key, false, false, `${selected.label} 자료`)
+    setHistoryLoading(true)
+    setHistoryStatus(`${selected.label} 자료를 조회하는 중입니다...`)
+    try {
+      const results = await runWithConcurrency(filteredStations, 3, async (station) => {
+        const fetchRange = async (start, end) => {
+          const map = new Map()
+          let successfulRequests = 0
+          for (const range of splitInstrumentHistoryRangeByMonth(start, end)) {
+            try {
+              const rows = await fetchHrfcoWaterLevelRowsBetween(apiKey, station.name, range.start, range.end)
+              successfulRequests += 1
+              rows.forEach(row => {
+                const date = parseYmdhmToDate(row.ymdhm)
+                if (date && date >= start && date <= end) map.set(row.ymdhm, row.value)
+              })
+            } catch (error) {
+              console.warn('Short history request failed:', error?.message || 'request failed')
+            }
+          }
+          return { map, successfulRequests }
+        }
+        const direct = await fetchRange(queryStart, queryEnd)
+        if (direct.map.size) return { map: direct.map, fallback: false }
+        // The provider may not yet publish today's observations. Search recent
+        // history, then use the latest available observation as the end time.
+        const previousEnd = new Date(queryEnd.getTime())
+        previousEnd.setHours(0, 0, 0, 0)
+        previousEnd.setMinutes(-10)
+        let anySuccess = direct.successfulRequests > 0
+        for (const end of [queryEnd, previousEnd]) {
+          const start = new Date(end.getTime() - 72 * 60 * 60 * 1000)
+          const recent = await fetchRange(start, end)
+          anySuccess = anySuccess || recent.successfulRequests > 0
+          const latest = sortYmdhmList([...recent.map.keys()], false)[0]
+          if (!latest) continue
+          const latestDate = parseYmdhmToDate(latest)
+          const cutoff = new Date(latestDate.getTime() - duration)
+          const map = new Map([...recent.map].filter(([time]) => parseYmdhmToDate(time) >= cutoff))
+          return { map, fallback: true }
+        }
+        return { map: new Map(), fallback: false, failed: !anySuccess }
+      })
+      const rowsByStation = {}
+      const times = []
+      let fallbackCount = 0, emptyCount = 0, failCount = 0
+      results.forEach((result, index) => {
+        const station = filteredStations[index]
+        if (!result || result.error || result.failed) { failCount += 1; return }
+        if (result.fallback) fallbackCount += 1
+        if (!result.map.size) emptyCount += 1
+        rowsByStation[station.id] = Object.fromEntries(result.map)
+        times.push(...result.map.keys())
+      })
+      const sortedTimes = sortYmdhmList(times, false)
+      setHistoryRowsByStation(rowsByStation)
+      setHistoryTimes(sortedTimes)
+      setHistoryLoadedLabel(sortedTimes.length ? `${formatYmdhm(sortedTimes[sortedTimes.length - 1])} ~ ${formatYmdhm(sortedTimes[0])} 자료` : '조회 자료 없음')
+      setHistoryStatus(`${sortedTimes.length ? '조회 완료' : '조회된 수위 자료 없음'}${fallbackCount ? ` · 최신 관측시각 기준 ${fallbackCount}개 지점 (현재 시각 기준 아님)` : ''}${emptyCount ? ` · 자료 없음 ${emptyCount}개 지점` : ''}${failCount ? ` · 조회 실패 ${failCount}개 지점` : ''}`)
+    } catch (error) {
+      setHistoryStatus(error instanceof Error ? error.message : '수위 자료 조회 실패')
+    } finally {
+      setHistoryLoading(false)
+    }
   }
 
   const handleLoadCustomPeriod = async () => {
@@ -5157,6 +5223,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '3h' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('3h')}
+              disabled={historyLoading}
             >
               3시간
             </button>
@@ -5164,6 +5231,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '6h' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('6h')}
+              disabled={historyLoading}
             >
               6시간
             </button>
@@ -5171,6 +5239,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '12h' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('12h')}
+              disabled={historyLoading}
             >
               12시간
             </button>
@@ -5178,6 +5247,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === '1d' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('1d')}
+              disabled={historyLoading}
             >
               1일
             </button>
@@ -5185,6 +5255,7 @@ function InstrumentMeasurementPage({ groups, hrfcoApiKey, onHrfcoApiKeyChange })
             <button
               className={periodKey === 'all' ? 'btn' : 'btn secondary'}
               onClick={() => handleLoadPeriod('all')}
+              disabled={historyLoading}
             >
               전체
             </button>
